@@ -1,5 +1,9 @@
 # agentphone-preflight
 
+Giving an AI agent its own phone number means one bad setup can place a real call or send a real text before a person approves it, trust a forged webhook, or leave private phone numbers and secrets sitting in a call transcript.
+
+A person can run this offline checker on a saved local file, or hand that file to their AI coding bot, and get a pass or blocked result before the agent touches a live number.
+
 Offline preflight gate for AgentPhone MCP configuration, MCP tool definitions, webhook deliveries, and call receipts.
 
 It reads local JSON only. It never places a call, sends a message, or contacts AgentPhone.
