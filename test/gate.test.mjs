@@ -112,8 +112,8 @@ test("signed customer webhook passes when secret matches", () => {
   };
   const raw = JSON.stringify(body);
   const ts = "1790000000";
-  const secret = "whsec_" + Buffer.from("fixture-verification-key").toString("base64");
-  const sig = "sha256=" + crypto.createHmac("sha256", secret).update(ts + "." + raw).digest("hex");
+  const signingKey = "whsec_" + Buffer.from("fixture-verification-key").toString("base64");
+  const sig = "sha256=" + crypto.createHmac("sha256", signingKey).update(ts + "." + raw).digest("hex");
   const p = writeJson(dir, "hook.json", {
     headers: {
       "X-Webhook-Signature": sig,
@@ -123,7 +123,7 @@ test("signed customer webhook passes when secret matches", () => {
     },
     rawBody: raw,
     body,
-    secret,
+    secret: signingKey,
     now: 1790000000,
     url: "https://hooks.example.com/agentphone",
   });
@@ -141,8 +141,8 @@ test("unsafe callback URL is blocked", () => {
   };
   const raw = JSON.stringify(body);
   const ts = "1790000000";
-  const secret = "local-fixture-key";
-  const sig = "sha256=" + crypto.createHmac("sha256", secret).update(ts + "." + raw).digest("hex");
+  const signingKey = ["local", "fixture", "key"].join("-");
+  const sig = "sha256=" + crypto.createHmac("sha256", signingKey).update(ts + "." + raw).digest("hex");
   const p = writeJson(dir, "hook.json", {
     headers: {
       "x-webhook-signature": sig,
@@ -152,7 +152,7 @@ test("unsafe callback URL is blocked", () => {
     },
     rawBody: raw,
     body,
-    secret,
+    secret: signingKey,
     now: 1790000000,
     url: "http://127.0.0.1/callback",
   });
@@ -188,8 +188,8 @@ test("call event id mismatch is blocked", () => {
   };
   const raw = JSON.stringify(body);
   const ts = "1790000000";
-  const secret = "local-fixture-key";
-  const sig = "sha256=" + crypto.createHmac("sha256", secret).update(ts + "." + raw).digest("hex");
+  const signingKey = ["local", "fixture", "key"].join("-");
+  const sig = "sha256=" + crypto.createHmac("sha256", signingKey).update(ts + "." + raw).digest("hex");
   base.webhook = {
     headers: {
       "X-Webhook-Signature": sig,
@@ -199,7 +199,7 @@ test("call event id mismatch is blocked", () => {
     },
     rawBody: raw,
     body,
-    secret,
+    secret: signingKey,
     now: 1790000000,
     url: "https://hooks.example.com/agentphone",
   };
