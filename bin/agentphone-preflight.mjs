@@ -21,6 +21,12 @@ function usage() {
   ].join("\n");
 }
 
+function safeOption(arg) {
+  const text = String(arg);
+  if (/whsec_|Bearer\s|sk-|AKIA|ASIA|gh[pousr]_|xox[baprs]-|PRIVATE KEY/i.test(text)) return "<redacted>";
+  return text;
+}
+
 const args = process.argv.slice(2);
 let json = false;
 let target = null;
@@ -61,7 +67,7 @@ for (let i = 0; i < args.length && !stop; i++) {
   } else if (!endOpts && arg === "--json") {
     json = true;
   } else if (!endOpts && arg.startsWith("-")) {
-    failUsage("unknown option " + arg);
+    failUsage("unknown option " + safeOption(arg));
   } else if (target === null) {
     target = arg;
   } else {

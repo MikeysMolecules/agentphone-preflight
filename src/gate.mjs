@@ -269,19 +269,34 @@ function own(obj, key) {
   return obj && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key);
 }
 
-function headerMap(headers) {
+function headerMap(headers, conflicts) {
   const out = Object.create(null);
   if (!headers || typeof headers !== "object" || Array.isArray(headers)) return out;
   for (const key of Object.keys(headers)) {
-    out[String(key).toLowerCase()] = headers[key];
+    const lower = String(key).toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(out, lower) && !sameHeaderValue(out[lower], headers[key])) {
+      if (conflicts && !conflicts.includes(lower)) conflicts.push(lower);
+    }
+    out[lower] = headers[key];
   }
   return out;
 }
 
+function sameHeaderValue(a, b) {
+  if (a === b) return true;
+  try { return JSON.stringify(a) === JSON.stringify(b); } catch { return false; }
+}
+
+function withoutRedactionMarkers(text) {
+  return text.replace(/\[(?:redacted|masked)\]|\*{3,}|redacted/gi, " ");
+}
+
 function looksSecret(text) {
   if (typeof text !== "string") return false;
-  if (REDACTED_RE.test(text) && !/whsec_[A-Za-z0-9+/=]{8,}/.test(text)) return false;
-  return SECRET_RES.some((re) => re.test(text));
+  // A redaction marker only stands in for the value it replaced. Markers are
+  // removed first, and any secret that is still present is reported.
+  const rest = withoutRedactionMarkers(text);
+  return SECRET_RES.some((re) => re.test(rest));
 }
 
 function scanSensitive(value, file, findings, keyPath, depth, parent) {
@@ -298,9 +313,9 @@ function scanSensitive(value, file, findings, keyPath, depth, parent) {
     const verificationSlot = leafForSecret === "secret" && parent && typeof parent === "object" && Object.prototype.hasOwnProperty.call(parent, "headers");
     if (!verificationSlot && looksSecret(value)) finding(findings, "APG040", file, "unredacted secret shaped value at " + keyPath);
     const leaf = keyPath.split(".").pop() || "";
-    if (EMAIL_RE.test(value) && !REDACTED_RE.test(value)) finding(findings, "APG041", file, "unredacted email at " + keyPath);
+    if (EMAIL_RE.test(withoutRedactionMarkers(value))) finding(findings, "APG041", file, "unredacted email at " + keyPath);
     if (SSN_RE.test(value)) finding(findings, "APG042", file, "unredacted government id shaped value at " + keyPath);
-    if (!PHONE_FIELDS.has(leaf) && PHONE_RE.test(value) && !REDACTED_RE.test(value) && /(?:^|\.)(?:transcript|message|summary|content|response|notes)$/i.test(leaf)) {
+    if (!PHONE_FIELDS.has(leaf) && PHONE_RE.test(withoutRedactionMarkers(value)) && /(?:^|\.)(?:transcript|message|summary|content|response|notes)$/i.test(leaf)) {
       finding(findings, "APG043", file, "unredacted phone number in free text at " + keyPath);
     }
     return;
@@ -331,15 +346,97 @@ function unsafeUrl(raw) {
   const proto = url.protocol.toLowerCase();
   if (proto !== "https:") return "callback URL must use https";
   if (url.username || url.password) return "callback URL must not include credentials";
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (host === "localhost" || host.endsWith(".localhost") || host === "127.0.0.1" || host === "::1" || host === "0.0.0.0") {
-    return "callback URL points at a loopback host";
-  }
-  if (host === "169.254.169.254" || host === "metadata.google.internal") return "callback URL points at a metadata host";
-  if (/^10\./.test(host) || /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[0-1])\./.test(host) || /^169\.254\./.test(host)) {
-    return "callback URL points at a private address";
+  let host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  while (host.endsWith(".")) host = host.slice(0, -1);
+  if (host === "localhost" || host.endsWith(".localhost")) return "callback URL points at a loopback host";
+  if (host === "metadata.google.internal" || host === "metadata") return "callback URL points at a metadata host";
+  if (host.includes(":")) {
+    const why = unsafeIpv6(host);
+    if (why) return why;
+  } else {
+    const v4 = parseIpv4(host);
+    if (v4 && unsafeIpv4(v4)) return "callback URL points at a loopback, private, link local, or shared address";
   }
   if (host.endsWith(".local") || host.endsWith(".internal")) return "callback URL points at an internal host";
+  return null;
+}
+
+function parseIpv4(host) {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!m) return null;
+  const parts = m.slice(1).map(Number);
+  if (parts.some((n) => n > 255)) return null;
+  return parts;
+}
+
+function unsafeIpv4(p) {
+  const [a, b] = p;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && p[2] === 0) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true;
+  return false;
+}
+
+function expandIpv6(host) {
+  let text = host;
+  const zone = text.indexOf("%");
+  if (zone >= 0) text = text.slice(0, zone);
+  // Trailing dotted IPv4, for example ::ffff:127.0.0.1
+  const dotted = /(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(text);
+  if (dotted) {
+    const v4 = parseIpv4(dotted[1]);
+    if (!v4) return null;
+    const hi = ((v4[0] << 8) | v4[1]).toString(16);
+    const lo = ((v4[2] << 8) | v4[3]).toString(16);
+    text = text.slice(0, dotted.index) + hi + ":" + lo;
+  }
+  const halves = text.split("::");
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  let groups;
+  if (halves.length === 2) {
+    const fill = 8 - head.length - tail.length;
+    if (fill < 0) return null;
+    groups = [...head, ...Array(fill).fill("0"), ...tail];
+  } else {
+    groups = head;
+  }
+  if (groups.length !== 8) return null;
+  const out = [];
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    out.push(parseInt(g, 16));
+  }
+  return out;
+}
+
+function unsafeIpv6(host) {
+  const g = expandIpv6(host);
+  if (!g) return "callback URL host is not a valid IPv6 address";
+  const firstFiveZero = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+  if (g.every((x) => x === 0)) return "callback URL points at the unspecified address";
+  if (firstFiveZero && g[5] === 0 && g[6] === 0 && g[7] === 1) return "callback URL points at a loopback host";
+  if ((g[0] & 0xfe00) === 0xfc00) return "callback URL points at a private address";
+  if ((g[0] & 0xffc0) === 0xfe80) return "callback URL points at a link local address";
+  if ((g[0] & 0xffc0) === 0xfec0) return "callback URL points at a private address";
+  if ((g[0] & 0xff00) === 0xff00) return "callback URL points at a multicast address";
+  const embedded = (hi, lo) => [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+  // IPv4 mapped ::ffff:0:0/96 and deprecated IPv4 compatible ::/96
+  if (firstFiveZero && (g[5] === 0xffff || g[5] === 0)) {
+    if (unsafeIpv4(embedded(g[6], g[7]))) return "callback URL points at an embedded loopback, private, link local, or shared IPv4 address";
+  }
+  // NAT64 well known prefix 64:ff9b::/96 and local use prefix 64:ff9b:1::/48
+  if (g[0] === 0x64 && g[1] === 0xff9b && ((g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) || g[2] === 1)) {
+    if (g[2] === 1 || unsafeIpv4(embedded(g[6], g[7]))) return "callback URL points at a NAT64 translated private or loopback address";
+  }
+  // 6to4 2002::/16 embeds an IPv4 address in the next 32 bits
+  if (g[0] === 0x2002 && unsafeIpv4(embedded(g[1], g[2]))) return "callback URL points at a 6to4 embedded private or loopback address";
   return null;
 }
 
@@ -420,14 +517,15 @@ function checkTools(tools, file, findings) {
       finding(findings, "APG023", file, "tool definition is missing name");
       continue;
     }
-    if (seen[name]) finding(findings, "APG024", file, "duplicate tool name " + name);
+    const shown = looksSecret(name) || EMAIL_RE.test(name) ? "<redacted>" : name;
+    if (seen[name]) finding(findings, "APG024", file, "duplicate tool name " + shown);
     seen[name] = true;
-    if (!KNOWN_TOOLS.has(name)) finding(findings, "APG025", file, "unknown MCP tool " + name);
+    if (!KNOWN_TOOLS.has(name)) finding(findings, "APG025", file, "unknown MCP tool " + shown);
     const schema = tool.inputSchema || tool.input_schema;
-    if (!schema || typeof schema !== "object") finding(findings, "APG026", file, "tool " + name + " is missing inputSchema");
-    else if (schema.type && schema.type !== "object") finding(findings, "APG026", file, "tool " + name + " inputSchema type is not object");
+    if (!schema || typeof schema !== "object") finding(findings, "APG026", file, "tool " + shown + " is missing inputSchema");
+    else if (schema.type && schema.type !== "object") finding(findings, "APG026", file, "tool " + shown + " inputSchema type is not object");
     if (CONFIRM_TOOLS.has(name) && !schemaHasConfirm(schema)) {
-      finding(findings, "APG027", file, "tool " + name + " does not declare confirm");
+      finding(findings, "APG027", file, "tool " + shown + " does not declare confirm");
     }
   }
 }
@@ -460,6 +558,26 @@ function checkToolCalls(calls, file, findings) {
   }
 }
 
+function canonicalJson(value) {
+  if (Array.isArray(value)) return "[" + value.map((v) => canonicalJson(v)).join(",") + "]";
+  if (value && typeof value === "object") {
+    const keys = Object.keys(value).sort();
+    return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(value[k])).join(",") + "}";
+  }
+  return JSON.stringify(value === undefined ? null : value);
+}
+
+function sameSignedContent(rawBody, body) {
+  if (typeof rawBody !== "string") return false;
+  let signed;
+  try { signed = JSON.parse(rawBody); } catch { return false; }
+  let shown = body;
+  if (typeof body === "string") {
+    try { shown = JSON.parse(body); } catch { return false; }
+  }
+  return canonicalJson(signed) === canonicalJson(shown);
+}
+
 function rawBodyOf(envelope) {
   if (typeof envelope.rawBody === "string") return envelope.rawBody;
   if (typeof envelope.body === "string") return envelope.body;
@@ -490,7 +608,10 @@ function checkTimestamp(ts, now, file, findings) {
     finding(findings, "APG033", file, "webhook timestamp is missing or not unix seconds");
     return;
   }
-  if (now === undefined || now === null || now === "") return;
+  if (now === undefined || now === null || now === "") {
+    finding(findings, "APG033", file, "webhook freshness cannot be checked: now is missing");
+    return;
+  }
   const nowNum = Number(now);
   const tsNum = Number(ts);
   if (!Number.isFinite(nowNum) || !Number.isFinite(tsNum)) {
@@ -505,10 +626,17 @@ function checkWebhook(envelope, file, findings) {
     finding(findings, "APG031", file, "webhook envelope is not an object");
     return null;
   }
-  const headers = headerMap(envelope.headers);
+  const headerConflicts = [];
+  const headers = headerMap(envelope.headers, headerConflicts);
+  if (headerConflicts.length) finding(findings, "APG038", file, "conflicting duplicate headers that differ only by case");
   const raw = rawBodyOf(envelope);
   const body = bodyObject(envelope);
   if (!body || typeof body !== "object") finding(findings, "APG032", file, "webhook body is missing or not JSON");
+  if (own(envelope, "rawBody") && own(envelope, "body")) {
+    if (!sameSignedContent(envelope.rawBody, envelope.body)) {
+      finding(findings, "APG032", file, "rawBody and body differ, so the signed bytes are not the content that was checked");
+    }
+  }
 
   const stdSig = headers["webhook-signature"];
   const stdId = headers["webhook-id"];
@@ -666,6 +794,7 @@ function checkDocument(doc, file, findings) {
     const hooks = [];
     if (own(doc, "webhook")) hooks.push(doc.webhook);
     if (Array.isArray(doc.webhooks)) hooks.push(...doc.webhooks);
+    else if (own(doc, "webhooks")) finding(findings, "APG031", file, "webhooks must be an array");
     for (const hook of hooks) {
       const cid = checkWebhook(hook, file, findings);
       if (cid) eventCallIds.push(cid);
@@ -673,6 +802,7 @@ function checkDocument(doc, file, findings) {
     const receipts = [];
     if (own(doc, "callReceipt")) receipts.push(doc.callReceipt);
     if (Array.isArray(doc.callReceipts)) receipts.push(...doc.callReceipts);
+    else if (own(doc, "callReceipts")) finding(findings, "APG070", file, "callReceipts must be an array");
     for (const receipt of receipts) {
       const cid = checkCallReceipt(receipt, file, findings);
       if (cid) callIds.push(cid);
@@ -688,7 +818,10 @@ function checkDocument(doc, file, findings) {
     return;
   }
   if (kind === "mcp") return checkMcpConfig(doc, file, findings);
-  if (kind === "tools") return checkTools(doc, file, findings);
+  if (kind === "tools") {
+    if (doc.length === 0) finding(findings, "APG001", file, "no tool definitions");
+    return checkTools(doc, file, findings);
+  }
   if (kind === "tool") return checkTools([doc], file, findings);
   if (kind === "webhook") return checkWebhook(doc, file, findings);
   if (kind === "call") return checkCallReceipt(doc, file, findings);
@@ -711,6 +844,10 @@ function parseDocument(buf, file, findings) {
     parsed = JSON.parse(text);
   } catch {
     finding(findings, "APG004", file, "malformed JSON");
+    return null;
+  }
+  if (parsed === null) {
+    finding(findings, "APG001", file, "document is null");
     return null;
   }
   return nullProto(parsed);
@@ -749,7 +886,7 @@ function collectFiles(target) {
         continue;
       }
       if (!lst.isFile()) throw new IoError("not a regular file");
-      if (!full.endsWith(".json")) continue;
+      if (!/\.json$/i.test(full)) continue;
       if (files.length >= MAX_FILES) throw new IoError("file count exceeds cap");
       files.push({ abs: full, rel: path.relative(rootReal, full) || ent.name });
     }
