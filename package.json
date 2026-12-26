@@ -1,0 +1,26 @@
+{
+  "name": "agentphone-preflight",
+  "version": "0.1.0",
+  "description": "Offline preflight gate for AgentPhone MCP config, tool definitions, webhook deliveries, and call receipts.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "agentphone-preflight": "./bin/agentphone-preflight.mjs"
+  },
+  "exports": {
+    ".": "./src/gate.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "files": [
+    "bin",
+    "src",
+    "fixtures",
+    "README.md",
+    "LICENSE"
+  ]
+}
